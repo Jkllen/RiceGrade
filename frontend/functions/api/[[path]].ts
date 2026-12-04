@@ -142,7 +142,11 @@ function parseNumber(obj: Row, fieldName: string, required: boolean): number|nul
 function validateEval(p:Row) {
   const lot = field(p,'lot_id',80).trim(); const run = field(p,'test_run_id',80).trim();
   const date = field(p,'test_date',10);
-  if (!lot || !run || !/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(`${date}T00:00:00Z`))) fail(422,'Valid lot, test-run, and date are required');
+  // Date.parse can normalize impossible calendar dates (for example 2026-02-31).
+  // Round-trip the UTC value to reject dates that do not actually exist.
+  const parsedDate = /^\d{4}-\d{2}-\d{2}$/.test(date) ? new Date(`${date}T00:00:00Z`) : null;
+  if (!lot || !run || !parsedDate || Number.isNaN(parsedDate.getTime()) ||
+      parsedDate.toISOString().slice(0,10) !== date) fail(422,'Valid lot, test-run, and date are required');
   const paddy = parseNumber(p,'paddy_input_weight',true)!;
   const milled = parseNumber(p,'total_milled_rice_weight',true)!;
   // Preserve legacy D1 columns, but do not accept unused measurements on new runs.
@@ -193,6 +197,10 @@ function parseScreening(result:unknown):Row {
       ML_CLASSES.some(name => !Number.isInteger(counts[name]) || Number(counts[name])<0 ||
         typeof shares[name]!=='number' || !Number.isFinite(shares[name]) || Number(shares[name])<0 || Number(shares[name])>100) ||
       ML_CLASSES.reduce((sum,name)=>sum+Number(counts[name]),0)!==r.total_grains) fail(502,'Model returned inconsistent grain counts');
+  // The model's percentages must match its counts (tolerance for 2-decimal rounding).
+  if (ML_CLASSES.some(name => Math.abs(Number(shares[name]) -
+      100*Number(counts[name])/Number(r.total_grains)) > 0.01))
+    fail(502,'Model returned inconsistent grain percentages');
   if(!Array.isArray(r.grains)||r.grains.length!==r.total_grains ||
       !Array.isArray(r.segmentation_warnings) || r.segmentation_warnings.length>30 ||
       r.segmentation_warnings.some((w:unknown)=>typeof w!=='string'||w.length>250)) fail(502,'Model returned invalid grain details');
@@ -204,6 +212,19 @@ function parseScreening(result:unknown):Row {
       !Array.isArray(p.bbox_xywh) || p.bbox_xywh.length!==4 ||
       p.bbox_xywh.some((n:unknown)=>typeof n!=='number'||!Number.isFinite(n)||n<0);
   })) fail(502,'Model returned malformed grain predictions');
+  // Cross-check per-grain classifications against the reported aggregate counts.
+  // Region IDs must also be unique and in the expected zero-based index range.
+  const seenGrains = new Set<number>();
+  const actualCounts: Record<string,number> = Object.fromEntries(ML_CLASSES.map(name => [name,0]));
+  for (const grain of r.grains as Row[]) {
+    const index = Number(grain.grain_index);
+    if (index < 0 || index >= Number(r.total_grains) || seenGrains.has(index))
+      fail(502,'Model returned duplicate or out-of-range grain indices');
+    seenGrains.add(index);
+    actualCounts[String(grain.category)]++;
+  }
+  if (ML_CLASSES.some(name => actualCounts[name] !== counts[name]))
+    fail(502,'Model returned grain labels inconsistent with class counts');
   const imgWidth=r.image_width;
   const imgHeight=r.image_height;
   if ((imgWidth!==undefined || imgHeight!==undefined) &&

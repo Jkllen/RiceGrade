@@ -43,6 +43,8 @@ result=await api('POST','/auth/sign-in',{email:'student@example.org',password:'c
 result=await api('PATCH','/auth/profile',{full_name:'Updated Operator',role:'qa'},token);assert.equal(result.data.full_name,'Updated Operator');
 result=await api('POST','/evaluations',{lot_id:'Lot-1',test_run_id:'Run-1',test_date:'2026-10-12',paddy_input_weight:1000,total_milled_rice_weight:670,head_rice_weight:480,machine_notes:'Test only'},token);
 assert.equal(result.status,201);assert.equal(result.data.total_milling_recovery,67);assert.equal(result.data.brown_rice_recovery,null);assert.equal(result.data.moisture_content,null);const id=result.data.id;
+// Strict calendar validation: JS Date.parse otherwise rolls February 31 into March.
+result=await api('POST','/evaluations',{lot_id:'Lot-invalid-date',test_run_id:'Run-invalid-date',test_date:'2026-02-31',paddy_input_weight:1000,total_milled_rice_weight:650},token);assert.equal(result.status,422);
 result=await api('GET','/evaluations',undefined,token);assert.equal(result.data.length,1);assert.equal(result.data[0].has_image,false);
 result=await api('GET',`/evaluations/${id}`,undefined,token);assert.equal(result.data.head_rice_recovery,48);
 result=await api('POST','/evaluations',{lot_id:'Lot-legacy',test_run_id:'Run-legacy',test_date:'2026-10-12',paddy_input_weight:1000,total_milled_rice_weight:650,moisture_content:13},token);assert.equal(result.status,422);
@@ -74,12 +76,13 @@ result=await api('POST',`/evaluations/${id}/screening`,undefined,other,{IMAGES:i
 result=await api('POST',`/evaluations/${id}/screening`,undefined,token,{IMAGES:images});assert.equal(result.status,503);
 const modelEnv={IMAGES:images,RICEGRADE_ML_ORIGIN:'https://ricegrade-model.example.workers.dev',RICEGRADE_ML_TOKEN:'a'.repeat(64)};
 const modelMock=globalThis.fetch;let modelRequests=0;
+let simulatedModelFault=null;
 globalThis.fetch=async (url,opts)=>{
   assert.equal(url,'https://ricegrade-model.example.workers.dev/predict/image');
   assert.equal(opts.headers['X-RiceGrade-Service-Key'],modelEnv.RICEGRADE_ML_TOKEN);
   assert.equal(opts.headers['Content-Type'],'image/jpeg');
   modelRequests++;
-  return Response.json({status:'experimental_unvalidated_segmentation',segmentation_source:'experimental_opencv_unvalidated',
+  const fakePrediction={status:'experimental_unvalidated_segmentation',segmentation_source:'experimental_opencv_unvalidated',
     measurement_basis:'grain_count_not_weight',manual_verification_required:true,model_configuration:'hybrid',
     model_validation_scope:'held_out_annotated_masks_only',confidence_note:'not calibrated',
     classes:['broken_grain','chalky_grain','discolored_grain','whole_grain'],total_grains:2,
@@ -87,7 +90,12 @@ globalThis.fetch=async (url,opts)=>{
     count_percentages:{broken_grain:50,chalky_grain:0,discolored_grain:0,whole_grain:50},
     grains:[{grain_index:0,bbox_xywh:[10,10,5,15],category:'broken_grain',score:0.7},
       {grain_index:1,bbox_xywh:[30,30,5,15],category:'whole_grain',score:0.8}],
-    segmentation_warnings:['Unvalidated segmentation'],dss_result:null,official_grade:null});
+    segmentation_warnings:['Unvalidated segmentation'],dss_result:null,official_grade:null};
+  if (simulatedModelFault==='bad_percentages') fakePrediction.count_percentages.broken_grain=60;
+  if (simulatedModelFault==='bad_class_count') fakePrediction.grains[1].category='broken_grain';
+  if (simulatedModelFault==='duplicate_index') fakePrediction.grains[1].grain_index=0;
+  if (simulatedModelFault==='out_of_range_index') fakePrediction.grains[1].grain_index=2;
+  return Response.json(fakePrediction);
 };
 try {
   result=await api('POST',`/evaluations/${id}/screening`,undefined,token,modelEnv);
@@ -120,6 +128,25 @@ try {
   result=await api('POST',`/evaluations/${id}/screening`,undefined,token,{...privateEnv,RICEGRADE_ML_TOKEN:undefined});
   assert.equal(result.status,503);
   assert.equal(internalCalls,1);
+  // Invalid ML responses must be rejected, never persisted as a completed screening.
+  for (const badOutput of ['bad_percentages','bad_class_count','duplicate_index','out_of_range_index']) {
+    const photo=new FormData(); photo.append('image',fakeImage);
+    result=await api('POST',`/evaluations/${id}/image`,photo,token,{IMAGES:images});
+    assert.equal(result.status,200);
+    simulatedModelFault=badOutput;
+    result=await api('POST',`/evaluations/${id}/screening`,undefined,token,modelEnv);
+    assert.equal(result.status,502,`Malformed response ${badOutput} should be rejected`);
+    result=await api('GET',`/evaluations/${id}/screening`,undefined,token);
+    assert.equal(result.data.status,'failed');
+    assert.equal(result.data.result,null);
+  }
+  // After uploading a replacement image, a valid result must still succeed.
+  const cleanPhoto=new FormData();cleanPhoto.append('image',fakeImage);
+  result=await api('POST',`/evaluations/${id}/image`,cleanPhoto,token,{IMAGES:images});
+  assert.equal(result.status,200);
+  simulatedModelFault=null;
+  result=await api('POST',`/evaluations/${id}/screening`,undefined,token,modelEnv);
+  assert.equal(result.status,200);assert.equal(result.data.result.total_grains,2);
 } finally {globalThis.fetch=modelMock;}
 result=await api('DELETE',`/evaluations/${id}`,undefined,token,{IMAGES:images});assert.equal(result.status,204);assert.equal(store.size,0);
 result=await api('GET','/evaluations',undefined,token);assert.equal(result.data.length,0);
